@@ -1,0 +1,9 @@
+{
+  "id": "indev-websocket",
+  "name": "Indev WebSocket",
+  "version": "1.2.0",
+  "side": "server",
+  "entrypoints": {
+    "server": ["indev.websocket.WebSocketMod"]
+  }
+}
