@@ -5,7 +5,6 @@ mod terrain;
 
 use crate::World;
 use noise::Random;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use population::tree;
 
@@ -34,10 +33,7 @@ impl Default for GenOptions {
             size: 1,
             theme: 0,
             survival: true,
-            seed: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64,
+            seed: crate::unix_time().as_nanos() as u64,
         }
     }
 }
@@ -73,29 +69,58 @@ impl GenOptions {
     }
 }
 
-pub fn generate(opts: GenOptions, author: &str) -> World {
-    let (width, height, depth) = opts.dimensions();
-    let mut world = World::new(width, height, depth);
-    opts.environment(&mut world);
-    world.survival = opts.survival;
-    world.seed(opts.seed);
-    let mut random = Random::new(opts.seed);
-    terrain::raise(&mut world, opts, &mut random);
-    terrain::carve(&mut world, &mut random);
-    fluids::fill(&mut world, opts, &mut random);
-    population::populate(&mut world, opts, &mut random);
-    world.relight();
-    if opts.survival {
-        for _ in 0..1000 {
-            world.spawn_mobs(&[]);
+// The browser yields between stages; the native level worker runs them consecutively.
+pub struct Generator {
+    opts: GenOptions,
+    world: World,
+    random: Random,
+    stage: u8,
+}
+
+impl Generator {
+    pub fn new(opts: GenOptions, author: &str) -> Self {
+        let (width, height, depth) = opts.dimensions();
+        let mut world = World::new(width, height, depth);
+        opts.environment(&mut world);
+        world.survival = opts.survival;
+        world.seed(opts.seed);
+        world.author = author.into();
+        Self {
+            opts,
+            world,
+            random: Random::new(opts.seed),
+            stage: 0,
         }
     }
-    world.author = author.into();
-    world.created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    world
+
+    pub fn advance(&mut self) -> bool {
+        let w = &mut self.world;
+        match self.stage {
+            0 => terrain::raise(w, self.opts, &mut self.random),
+            1 => terrain::carve(w, &mut self.random),
+            2 => fluids::fill(w, self.opts, &mut self.random),
+            3 => population::populate(w, self.opts, &mut self.random),
+            4 => w.relight(),
+            5 if self.opts.survival => {
+                for _ in 0..1000 {
+                    w.spawn_mobs(&[]);
+                }
+            }
+            _ => return false,
+        }
+        self.stage += 1;
+        true
+    }
+
+    pub fn finish(mut self) -> World {
+        while self.advance() {}
+        self.world.created = crate::unix_time().as_millis() as i64;
+        self.world
+    }
+}
+
+pub fn generate(opts: GenOptions, author: &str) -> World {
+    Generator::new(opts, author).finish()
 }
 
 #[cfg(test)]

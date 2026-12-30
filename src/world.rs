@@ -84,10 +84,7 @@ fn opacity(id: u8) -> u8 {
 impl World {
     pub fn new(width: i32, height: i32, depth: i32) -> Self {
         let len = (width * height * depth) as usize;
-        let created = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
+        let created = crate::unix_time().as_millis() as i64;
         Self {
             width,
             height,

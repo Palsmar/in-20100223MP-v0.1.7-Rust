@@ -20,20 +20,27 @@ const LEVEL_LIMIT: usize = 3 * MAX_VOXELS + 32 * 1024 * 1024;
 const PLAYER_LIMIT: usize = 1024 * 1024;
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum compressed size for a .mclevel file, checked before reading an upload.
+pub const MAX_LEVEL_BYTES: usize = compressed_limit(LEVEL_LIMIT);
+
+const fn compressed_limit(limit: usize) -> usize {
+    limit + limit / 16
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn read_gzip<T>(
-    path: &Path,
+    source: impl BufRead,
+    size: u64,
     limit: usize,
     read: impl FnOnce(&mut Input) -> io::Result<T>,
 ) -> io::Result<T> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > (limit + limit / 16) as u64 {
+    if size > compressed_limit(limit) as u64 {
         return Err(invalid("compressed save is too large"));
     }
-    let decoder = GzDecoder::new(BufReader::new(file));
+    let decoder = GzDecoder::new(source);
     let mut reader = BufReader::new(decoder.take(limit as u64 + 1));
     let value = read(&mut Input::root(&mut reader, limit)?)?;
     // Force validation of the gzip trailer, even when NBT ends on a buffer
@@ -50,6 +57,16 @@ fn read_gzip<T>(
         return Err(invalid("oversized or trailing data in save"));
     }
     Ok(value)
+}
+
+fn encode_gzip<W: io::Write>(
+    sink: W,
+    limit: usize,
+    encode: impl FnOnce(&mut Output) -> io::Result<()>,
+) -> io::Result<W> {
+    let mut writer = BufWriter::new(GzEncoder::new(sink, Compression::fast()));
+    encode(&mut Output::new(&mut writer, limit))?;
+    writer.into_inner().map_err(|e| e.into_error())?.finish()
 }
 
 fn write_gzip(
@@ -73,10 +90,7 @@ fn write_gzip(
         }
     };
     let result = (|| {
-        let mut writer = BufWriter::new(GzEncoder::new(file, Compression::fast()));
-        encode(&mut Output::new(&mut writer, limit))?;
-        let gzip = writer.into_inner().map_err(|e| e.into_error())?;
-        gzip.finish()?.sync_all()?;
+        encode_gzip(file, limit, encode)?.sync_all()?;
         fs::rename(&temp, path)
     })();
     if let Err(e) = result {
@@ -96,7 +110,11 @@ pub fn save_player(path: &Path, player: &Player) -> io::Result<()> {
 }
 
 pub fn load_player(path: &Path, player: &mut Player) -> io::Result<()> {
-    let tag = read_gzip(path, PLAYER_LIMIT, |input| input.record())?;
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let tag = read_gzip(BufReader::new(file), size, PLAYER_LIMIT, |input| {
+        input.record()
+    })?;
     if !matches!(
         tag.text("id"),
         Some("ServerPlayer" | "LocalPlayer" | "Player")
@@ -235,35 +253,54 @@ fn read_settings(w: &mut World, about: &Compound, env: &Compound) {
     w.spawn_mobs = env.bool("SpawnMobs", w.spawn_mobs);
 }
 
+fn write_level(out: &mut Output, world: &World, player: Option<&Player>) -> io::Result<()> {
+    out.compound("MinecraftLevel")?;
+    write_settings(out, world)?;
+    write_map(out, world)?;
+    let entities = world.entities.iter().filter(|e| e.kind != 0);
+    out.records(
+        "Entities",
+        entities.clone().count() + usize::from(player.is_some()),
+    )?;
+    if let Some(p) = player {
+        records::write_player(out, p, "LocalPlayer")?;
+    }
+    for e in entities {
+        records::write_entity(out, e)?;
+    }
+    out.records("TileEntities", world.containers.len())?;
+    for (&pos, container) in &world.containers {
+        if !world.contains(pos) {
+            return Err(invalid("tile entity outside the map"));
+        }
+        records::write_container(out, pos, container)?;
+    }
+    out.end()
+}
+
 pub fn save(path: &Path, world: &World, player: Option<&Player>) -> io::Result<()> {
-    write_gzip(path, LEVEL_LIMIT, |out| {
-        out.compound("MinecraftLevel")?;
-        write_settings(out, world)?;
-        write_map(out, world)?;
-        let entities = world.entities.iter().filter(|e| e.kind != 0);
-        out.records(
-            "Entities",
-            entities.clone().count() + usize::from(player.is_some()),
-        )?;
-        if let Some(p) = player {
-            records::write_player(out, p, "LocalPlayer")?;
-        }
-        for e in entities {
-            records::write_entity(out, e)?;
-        }
-        out.records("TileEntities", world.containers.len())?;
-        for (&pos, container) in &world.containers {
-            if !world.contains(pos) {
-                return Err(invalid("tile entity outside the map"));
-            }
-            records::write_container(out, pos, container)?;
-        }
-        out.end()
+    write_gzip(path, LEVEL_LIMIT, |out| write_level(out, world, player))
+}
+
+/// Encode the same compressed .mclevel stream used by filesystem saves.
+pub fn encode(world: &World, player: Option<&Player>) -> io::Result<Vec<u8>> {
+    encode_gzip(Vec::new(), LEVEL_LIMIT, |out| {
+        write_level(out, world, player)
     })
 }
 
 pub fn load(path: &Path) -> io::Result<(World, Option<Player>)> {
-    let (mut w, player) = read_gzip(path, LEVEL_LIMIT, read_level)?;
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    load_level(BufReader::new(file), size)
+}
+
+pub fn decode(bytes: &[u8]) -> io::Result<(World, Option<Player>)> {
+    load_level(bytes, bytes.len() as u64)
+}
+
+fn load_level(source: impl BufRead, size: u64) -> io::Result<(World, Option<Player>)> {
+    let (mut w, player) = read_gzip(source, size, LEVEL_LIMIT, read_level)?;
     w.relight();
     Ok((w, player))
 }
