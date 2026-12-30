@@ -1,0 +1,26 @@
+/target/
+/options.txt
+/indev_servers.dat
+/server.log
+/screenshots/
+/saves/
+/resources/
+/cache/
+/assets/objects/
+/legacyfix/skin/
+/muted-players.txt
+/players/
+/backups/
+/*.mclevel
+/*.mclevel.old
+/server.properties
+/ops.txt
+/banned-*.txt
+/white-list.txt
+
+# Packaged builds and reference material
+/*.exe
+/*.zip
+/originals/
+/originals-src/
+/original-sounds/
