@@ -5,6 +5,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -15,7 +16,7 @@ Usage: server [nogui | --gui] [--dir PATH] [--properties FILE] [options]
   --dir PATH            Server working directory (created if missing)
   --properties FILE     Properties relative to server directory [server.properties]
   --bind IP             Listen on this address [127.0.0.1]
-  --port PORT           TCP port, 0 chooses an available port [25565]
+  --port PORT           TCP and WebSocket port, 0 chooses an available port [25565]
   --world NAME          Level in saves/ [world]
   --seed SEED           Numeric or text seed for a new level
   --max-players N       Concurrent player limit [16]
@@ -33,6 +34,8 @@ The server writes these defaults if the properties file does not exist:";
 const DEFAULTS: &str = "# Indev server properties
 server-ip=127.0.0.1
 port=25565
+# Comma-separated exact browser origins; leave empty to disable WebSockets.
+websocket-origins=http://127.0.0.1:8080,http://localhost:8080
 server-name=Minecraft Server
 motd=Welcome to my Minecraft Server!
 max-players=16
@@ -74,6 +77,7 @@ level-shape=0
 
 pub struct Config {
     pub address: SocketAddr,
+    pub websocket_origins: Arc<[String]>,
     pub name: String,
     pub motd: String,
     pub max_players: usize,
@@ -295,6 +299,12 @@ impl Config {
         };
         Ok(Self {
             address: SocketAddr::new(ip, props.get("port")?),
+            websocket_origins: props.0["websocket-origins"]
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_owned)
+                .collect(),
             name: props.get("server-name")?,
             motd: props.get("motd")?,
             max_players: props.number("max-players", 1, 256)?,

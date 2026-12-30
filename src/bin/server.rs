@@ -242,7 +242,7 @@ impl Server {
             {
                 continue;
             }
-            match Link::accept(socket) {
+            match Link::accept(socket, Arc::clone(&self.config.websocket_origins)) {
                 Ok(link) => self.pending.push(Pending::new(link)),
                 Err(e) => warn_log!("Unable to accept {addr}: {e}"),
             }
@@ -268,7 +268,7 @@ impl Server {
         {
             return Err("Too many connections!");
         }
-        let op = (link.ip.is_loopback() || self.config.remote_ops) && self.ops.contains(name);
+        let op = (link.is_local() || self.config.remote_ops) && self.ops.contains(name);
         let reserve = usize::from(!op && self.config.admin_slot);
         if self.clients.len() + reserve >= self.config.max_players {
             return Err("The server is full!");

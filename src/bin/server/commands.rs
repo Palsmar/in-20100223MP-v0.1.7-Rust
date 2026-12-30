@@ -183,7 +183,7 @@ impl Server {
                     let c = &mut self.clients[i];
                     match cmd {
                         "op" | "deop" => {
-                            c.op = enabled && (self.config.remote_ops || c.link.ip.is_loopback());
+                            c.op = enabled && (self.config.remote_ops || c.link.is_local());
                             if !c.op {
                                 c.invincible = false;
                                 c.solid = false;

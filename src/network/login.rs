@@ -1,9 +1,11 @@
-use super::{invalid, Client, Connection};
+use super::{invalid, now, Client, Connection, Instant};
 use crate::protocol::{inflate, VERSION};
 use crate::{Inventory, Packet, Player, Window, World};
 use glam::Vec3;
+#[cfg(not(target_arch = "wasm32"))]
+use std::future::Future;
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Larger than the largest normal generated maps. Both independent gzip
 // streams and the expanded volume must be bounded before allocating a World.
@@ -30,7 +32,7 @@ impl Transfer {
         if !(1..=4096).contains(&width)
             || !(1..=4096).contains(&depth)
             || !(1..=256).contains(&height)
-            || width as usize * depth as usize * height as usize > MAX_CELLS
+            || width as usize * depth as usize > MAX_CELLS / height as usize
         {
             return Err(invalid("Invalid network level dimensions"));
         }
@@ -55,14 +57,18 @@ fn invalid_stream(name: &str, e: io::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-// Loading doesn't run the normal tick or drain chat on the main thread.
-fn loading_packet(
+// Native I/O blocks on a loading worker; browser I/O yields to the frame loop.
+async fn loading_packet(
     conn: &mut Connection,
     messages: &mut Vec<String>,
     deadline: Instant,
 ) -> io::Result<Packet> {
     loop {
-        match conn.wait(deadline)? {
+        #[cfg(not(target_arch = "wasm32"))]
+        let received = conn.wait(deadline)?;
+        #[cfg(target_arch = "wasm32")]
+        let received = conn.wait(deadline).await?;
+        match received {
             Packet::KeepAlive => conn.send(Packet::KeepAlive),
             Packet::Chat(msg) => {
                 if messages.len() < 256 {
@@ -74,21 +80,51 @@ fn loading_packet(
     }
 }
 
+// The native transport waits synchronously, so the shared login future never
+// yields on its worker. No async runtime or polling loop is needed there.
+#[cfg(not(target_arch = "wasm32"))]
+fn blocking<T>(job: impl Future<Output = T>) -> T {
+    use std::task::{Context, Poll, Waker};
+    match std::pin::pin!(job).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => unreachable!("native transport yielded"),
+    }
+}
+
 impl Client {
-    /// Blocking through level verification, relighting and first server teleport.
-    /// Called by the loading worker, never by the render loop.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn connect(address: &str, name: &str, password: &str) -> io::Result<(Self, World, Player)> {
+        blocking(Self::login(address, name, password))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub async fn connect(
+        address: &str,
+        name: &str,
+        password: &str,
+    ) -> io::Result<(Self, World, Player)> {
+        Self::login(address, name, password).await
+    }
+
+    async fn login(address: &str, name: &str, password: &str) -> io::Result<(Self, World, Player)> {
+        #[cfg(not(target_arch = "wasm32"))]
         let mut conn = Connection::open(address)?;
-        let deadline = Instant::now() + LEVEL_TIMEOUT;
+        #[cfg(target_arch = "wasm32")]
+        let mut conn = Connection::open(address).await?;
+        let deadline = now() + LEVEL_TIMEOUT;
         conn.send(Packet::Handshake(name.into()));
         let mut sent_login = false;
         let mut login = None;
         let mut messages = Vec::new();
         loop {
-            match loading_packet(&mut conn, &mut messages, deadline)? {
+            match loading_packet(&mut conn, &mut messages, deadline).await? {
                 Packet::Handshake(secret) if !sent_login => {
                     if secret != "-" {
+                        #[cfg(not(target_arch = "wasm32"))]
                         crate::session::join(&secret)?;
+                        #[cfg(target_arch = "wasm32")]
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                            "This server requires a verified Minecraft session. Use the desktop client for online-mode servers."));
                     }
                     conn.send(Packet::Login(VERSION, name.into(), password.into(), 66));
                     sent_login = true;
@@ -116,7 +152,7 @@ impl Client {
             ticks: 0,
             last_pos: Vec3::ZERO,
             last_angles: (0.0, 0.0),
-            last_packet: Instant::now(),
+            last_packet: now(),
             selected: 0,
             digging: None,
             placements: Default::default(),
@@ -127,19 +163,28 @@ impl Client {
             pending: Default::default(),
             entities: Default::default(),
         };
-        let world = client.receive_level(deadline)?;
+        let world = client.receive_level(deadline).await?;
         let mut player = Player::new(name, &world);
         player.inv = Inventory::default();
-        client.enter_level(world, player, deadline)
+        client.enter_level(world, player, deadline).await
     }
 
-    /// Continue a `Poll::LevelInit` transfer on the loading worker, without
-    /// repeating the handshake or discarding the server's player state.
-    pub fn change_level(mut self, mut player: Player) -> io::Result<(Self, World, Player)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn change_level(self, player: Player) -> io::Result<(Self, World, Player)> {
+        blocking(self.transfer(player))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub async fn change_level(self, player: Player) -> io::Result<(Self, World, Player)> {
+        self.transfer(player).await
+    }
+
+    // A LevelInit during play continues without repeating the handshake.
+    async fn transfer(mut self, mut player: Player) -> io::Result<(Self, World, Player)> {
         let deadline = self.last_packet + LEVEL_TIMEOUT;
         self.leave_level(&mut player);
-        let world = self.receive_level(deadline)?;
-        self.enter_level(world, player, deadline)
+        let world = self.receive_level(deadline).await?;
+        self.enter_level(world, player, deadline).await
     }
 
     fn leave_level(&mut self, player: &mut Player) {
@@ -152,10 +197,10 @@ impl Client {
         player.wet = false;
     }
 
-    fn receive_level(&mut self, deadline: Instant) -> io::Result<World> {
+    async fn receive_level(&mut self, deadline: Instant) -> io::Result<World> {
         let mut transfer = Transfer::default();
         loop {
-            match loading_packet(&mut self.conn, &mut self.messages, deadline)? {
+            match loading_packet(&mut self.conn, &mut self.messages, deadline).await? {
                 Packet::UserType(status) => self.user_type = status,
                 // A new init supersedes both gzip streams, never concatenate
                 // chunks from the login world and a restored dimension.
@@ -170,20 +215,20 @@ impl Client {
         }
     }
 
-    fn enter_level(
+    async fn enter_level(
         mut self,
         mut world: World,
         mut player: Player,
         deadline: Instant,
     ) -> io::Result<(Self, World, Player)> {
         loop {
-            let packet = loading_packet(&mut self.conn, &mut self.messages, deadline)?;
+            let packet = loading_packet(&mut self.conn, &mut self.messages, deadline).await?;
             if matches!(packet, Packet::LevelInit) {
                 // A restore may also supersede a finalized lobby before
                 // teleport. Keep the original deadline and the live login.
                 self.leave_level(&mut player);
                 drop(world);
-                world = self.receive_level(deadline)?;
+                world = self.receive_level(deadline).await?;
                 continue;
             }
             let positioned = matches!(packet, Packet::Move(..) | Packet::Position(..));
@@ -193,7 +238,7 @@ impl Client {
             }
         }
         world.relight();
-        self.last_packet = Instant::now();
+        self.last_packet = now();
         Ok((self, world, player))
     }
 }

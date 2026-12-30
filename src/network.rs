@@ -1,8 +1,8 @@
-//! Client half of the Indev protocol. A loading worker handles login and level
-//! transfers; the in-game API exchanges packets with reader and writer threads.
+//! Protocol 8 over native TCP workers or a browser WebSocket byte stream.
 mod actions;
 mod entities;
 mod login;
+#[cfg_attr(target_arch = "wasm32", path = "network/websocket.rs")]
 mod transport;
 
 use crate::{item, Event, Packet, Player, Window, World};
@@ -11,8 +11,17 @@ use entities::Tracked;
 use glam::{IVec3, Vec3};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 use transport::Connection;
+
+#[cfg(target_arch = "wasm32")]
+use transport::{now, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+fn now() -> Instant {
+    Instant::now()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Poll {
@@ -62,18 +71,24 @@ fn block_change(w: &mut World, pos: IVec3, id: u8, data: u8) {
 
 impl Client {
     pub fn poll(&mut self, w: &mut World, p: &mut Player) -> io::Result<Poll> {
-        // Bound dispatch even when the receive thread keeps refilling the queue.
-        for _ in 0..256 {
-            let Some(packet) = self.conn.poll()? else {
-                break;
-            };
-            self.last_packet = Instant::now();
+        let start = now();
+        let mut received = 0;
+        while let Some(packet) = self.conn.poll()? {
+            self.last_packet = start;
             if matches!(packet, Packet::LevelInit) {
                 return Ok(Poll::LevelInit);
             }
             self.handle(packet, w, p)?;
+            // Native has a continuously refilled channel. A slow browser frame
+            // can span many server ticks: drain extra batches on a time budget.
+            received += 1;
+            if received % 256 == 0
+                && (!cfg!(target_arch = "wasm32") || now() >= start + Duration::from_millis(4))
+            {
+                break;
+            }
         }
-        if self.last_packet.elapsed() >= Duration::from_secs(60) {
+        if start >= self.last_packet + Duration::from_secs(60) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(Poll::Playing)
