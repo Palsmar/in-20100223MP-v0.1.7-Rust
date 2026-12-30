@@ -14,6 +14,10 @@
 /*.mclevel
 /*.mclevel.old
 /server.properties
+*.p12
+*.pfx
+*.pem
+*.key
 /ops.txt
 /banned-*.txt
 /white-list.txt
