@@ -1,4 +1,5 @@
 use std::fmt::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 
 use super::*;
@@ -158,6 +159,8 @@ pub struct Options {
     pub limit: bool,
     pub third_person: bool,
     pub voice: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub mic_status: String,
     pub microphone: usize,
     pub loopback: bool,
     pub distance: u8,
@@ -182,6 +185,8 @@ impl Default for Options {
             limit: false,
             third_person: false,
             voice: false,
+            #[cfg(target_arch = "wasm32")]
+            mic_status: String::new(),
             microphone: 0,
             loopback: false,
             distance: 0,
@@ -198,7 +203,11 @@ impl Default for Options {
 impl Options {
     pub(super) fn load() -> Self {
         let mut opts = Self::default();
-        if let Ok(source) = fs::read_to_string("options.txt") {
+        #[cfg(not(target_arch = "wasm32"))]
+        let source = fs::read_to_string("options.txt").ok();
+        #[cfg(target_arch = "wasm32")]
+        let source = crate::web::Settings::Options.read();
+        if let Some(source) = source {
             opts.read(&source);
         }
         opts
@@ -235,8 +244,13 @@ impl Options {
                 "limitFramerate" => self.limit = boolean,
                 "viewDistance" => self.distance = value.parse().unwrap_or(self.distance).min(3),
                 "difficulty" => self.difficulty = value.parse().unwrap_or(self.difficulty).min(3),
+                "lastServer" if cfg!(target_arch = "wasm32") => {
+                    value.clone_into(&mut self.last_server)
+                }
                 "lastServer" => self.last_server = value.replace('_', ":"),
                 "username" => self.remember_username(value),
+                // Browser device indices only identify inputs in the current permission session.
+                #[cfg(not(target_arch = "wasm32"))]
                 "microphone" => self.microphone = value.parse().unwrap_or(0),
                 "slider_Mouse" => self.sensitivity = slider().unwrap_or(self.sensitivity),
                 "slider_Voice" => self.volume = slider().unwrap_or(self.volume),
@@ -272,7 +286,11 @@ impl Options {
             self.anaglyph,
             self.limit,
             self.difficulty,
-            self.last_server.replace(':', "_"),
+            if cfg!(target_arch = "wasm32") {
+                std::borrow::Cow::Borrowed(self.last_server.as_str())
+            } else {
+                std::borrow::Cow::Owned(self.last_server.replace(':', "_"))
+            },
             self.username,
             self.microphone
         );
@@ -291,7 +309,11 @@ impl Options {
     }
 
     pub fn save(&self) {
-        if let Err(e) = fs::write("options.txt", self.encode()) {
+        #[cfg(target_arch = "wasm32")]
+        let result = crate::web::Settings::Options.write(&self.encode());
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = fs::write("options.txt", self.encode());
+        if let Err(e) = result {
             eprintln!("Failed to save options: {e}");
         }
     }
@@ -388,6 +410,15 @@ impl State {
                     opts.microphone != self.selected_input,
                 );
                 f.slider(x, y + 22, 200, &mut self.dragging, &mut opts.volume, true);
+                #[cfg(target_arch = "wasm32")]
+                if !opts.mic_status.is_empty() {
+                    f.center(
+                        &opts.mic_status,
+                        f.cx,
+                        y + 118,
+                        if opts.voice { 0xffffa0 } else { 0xff9090 },
+                    );
+                }
 
                 if voice {
                     opts.voice = !opts.voice;
@@ -416,7 +447,8 @@ impl State {
                 let mut selected = None;
                 for (i, (name, value)) in rows.iter().enumerate() {
                     let (x, y) = pair(i);
-                    if f.button(x, y - 12, 150, &format!("{name}: {value}"), true) {
+                    let enabled = i != 7 || !cfg!(target_arch = "wasm32");
+                    if f.button(x, y - 12, 150, &format!("{name}: {value}"), enabled) {
                         selected = Some(i);
                     }
                 }

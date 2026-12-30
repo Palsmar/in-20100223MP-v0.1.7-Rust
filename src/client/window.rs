@@ -42,6 +42,10 @@ impl WindowInput {
     pub fn begin_frame(&mut self) -> bool {
         self.lost_focus = false;
         utils::repeat_all_miniquad_input(self, self.subscriber);
+        #[cfg(target_arch = "wasm32")]
+        if crate::web::lost_pointer_lock() && self.grabbed {
+            self.lost_focus = true;
+        }
         if self.lost_focus || !self.focused {
             clear_input_queue();
         }
@@ -71,6 +75,7 @@ impl WindowInput {
         }
         if self.focused && self.center_pending {
             self.center_pending = false;
+            #[cfg(any(target_os = "linux", windows))]
             let (w, h) = miniquad::window::screen_size();
             #[cfg(target_os = "linux")]
             if let Some(pointer) = &self.pointer {

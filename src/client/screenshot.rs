@@ -1,10 +1,9 @@
 use glam::IVec3;
 use indev::{item, World};
 use macroquad::prelude::{Image, ImageFormat};
-use std::{
-    fs,
-    io::{self, BufWriter, Write},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs;
+use std::io::{self, BufWriter, Write};
 
 // F7 renders one 16-pixel tile per block. A huge long level would otherwise
 // require over half a gigabyte just for the output pixel buffer.
@@ -75,6 +74,7 @@ impl Strip<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn isometric(w: &World) -> io::Result<String> {
     fs::create_dir_all("screenshots")?;
     let (path, file) = (0..)
@@ -86,6 +86,19 @@ pub fn isometric(w: &World) -> io::Result<String> {
             }
         })
         .unwrap()?;
+    render(w, file)?;
+    Ok(path)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn isometric(w: &World) -> io::Result<String> {
+    let mut png = Vec::new();
+    render(w, &mut png)?;
+    crate::web::download_map(&png);
+    Ok("mc_map.png".into())
+}
+
+fn render(w: &World, file: impl Write) -> io::Result<()> {
     let width = (w.width + w.depth) * 16;
     let height = w.height * 16 + width / 2;
     let mut enc = png::Encoder::new(BufWriter::new(file), width as u32, height as u32);
@@ -126,5 +139,5 @@ pub fn isometric(w: &World) -> io::Result<String> {
     }
     stream.finish()?;
     writer.finish()?;
-    Ok(path)
+    Ok(())
 }

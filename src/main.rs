@@ -3,11 +3,17 @@
 use indev::{
     generation,
     network::{Client, Poll},
-    save, Action, Event, GenOptions, Player, Stack, World,
+    Action, Event, Player, Stack, World,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use indev::{save, GenOptions};
 use macroquad::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use std::future::Future;
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    env, io,
+    env,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -22,20 +28,28 @@ macro_rules! asset {
         ))
     };
 }
-#[path = "client/media.rs"]
+#[cfg_attr(not(target_arch = "wasm32"), path = "client/media.rs")]
+#[cfg_attr(target_arch = "wasm32", path = "client/web_media.rs")]
 mod media;
 #[path = "client/render.rs"]
 mod render;
 #[path = "client/screenshot.rs"]
 mod screenshot;
+#[cfg(target_arch = "wasm32")]
+#[path = "client/storage.rs"]
+mod storage;
 #[path = "client/ui.rs"]
 mod ui;
+#[cfg(target_arch = "wasm32")]
+#[path = "client/web.rs"]
+mod web;
 #[path = "client/window.rs"]
 mod window;
 use media::Media;
 use render::Renderer;
 use ui::{Cmd, Ui};
 
+#[cfg(not(target_arch = "wasm32"))]
 const HELP: &str = "Minecraft Indev MP (protocol 8)
 Usage: indev [--name PLAYER] [--fullscreen] [--load FILE | --connect HOST[:PORT] | --new]
   --creative                Start a new creative level
@@ -56,19 +70,17 @@ INDEV_PASSWORD provides the server password. INDEV_OFFLINE disables skin
 requests. Local music overrides: resources/music/*.ogg or *.wav; local skins:
 legacyfix/skin/NAME.png. Names and passwords are not encrypted on protocol 8.";
 
+#[derive(Default)]
 struct Launch {
     name: Option<String>,
     command: Option<Cmd>,
     fullscreen: bool,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Launch {
     fn parse() -> Result<Option<Self>, String> {
         let mut args = env::args().skip(1);
-        let mut launch = Self {
-            name: None,
-            command: None,
-            fullscreen: false,
-        };
+        let mut launch = Self::default();
         let mut opts = GenOptions::default();
         let mut new = false;
         while let Some(flag) = args.next() {
@@ -140,6 +152,9 @@ impl Launch {
 }
 
 fn main() {
+    #[cfg(target_arch = "wasm32")]
+    let launch = Launch::default();
+    #[cfg(not(target_arch = "wasm32"))]
     let launch = match Launch::parse() {
         Ok(Some(v)) => v,
         Ok(None) => {
@@ -177,6 +192,32 @@ fn main() {
     );
 }
 
+struct Loaded {
+    world: World,
+    player: Player,
+    network: Option<Client>,
+}
+
+impl Loaded {
+    fn local(world: World, saved: Option<Player>, name: &str) -> Self {
+        let mut player = saved.unwrap_or_else(|| Player::new(name, &world));
+        name.clone_into(&mut player.name);
+        Self {
+            world,
+            player,
+            network: None,
+        }
+    }
+
+    fn online((client, world, player): (Client, World, Player)) -> Self {
+        Self {
+            world,
+            player,
+            network: Some(client),
+        }
+    }
+}
+
 struct Session {
     world: World,
     player: Player,
@@ -192,12 +233,12 @@ struct Session {
 }
 
 impl Session {
-    fn new((world, player, network): Loaded) -> Self {
+    fn new(loaded: Loaded) -> Self {
         Self {
-            renderer: Renderer::new(&player),
-            world,
-            player,
-            network,
+            renderer: Renderer::new(&loaded.player),
+            world: loaded.world,
+            player: loaded.player,
+            network: loaded.network,
             digging: None,
             mining_held: false,
             using_held: false,
@@ -207,16 +248,27 @@ impl Session {
             time: 0.0,
         }
     }
+    fn online(&self) -> bool {
+        self.network.is_some()
+    }
+
     fn action(&mut self, action: Action) {
         if let Some(client) = &mut self.network {
-            client.action(&mut self.world, &mut self.player, action);
-        } else {
-            self.world.act(&mut self.player, action);
+            return client.action(&mut self.world, &mut self.player, action);
         }
+        self.world.act(&mut self.player, action);
+    }
+
+    fn tick(&mut self) {
+        if let Some(client) = &mut self.network {
+            return client.tick(&mut self.world, &mut self.player);
+        }
+        self.world.tick(&mut [&mut self.player]);
+        self.world.changes.clear();
     }
     fn resume(&self, ui: &mut Ui) {
         if self.dead {
-            ui.death(self.network.is_some());
+            ui.death(self.online());
         } else {
             ui.playing_now();
         }
@@ -280,7 +332,7 @@ impl Session {
             ui.build();
             return;
         }
-        if self.network.is_some() && (is_key_pressed(keys[7]) || is_key_pressed(KeyCode::Slash)) {
+        if self.online() && (is_key_pressed(keys[7]) || is_key_pressed(KeyCode::Slash)) {
             ui.chat(is_key_pressed(KeyCode::Slash));
             return;
         }
@@ -301,7 +353,7 @@ impl Session {
                 Err(e) => format!("Screenshot failed: {e}"),
             });
         }
-        if !self.player.survival && self.network.is_none() {
+        if !self.player.survival && !self.online() {
             if is_key_pressed(keys[9]) {
                 self.world.spawn = self.player.pos.floor().as_ivec3();
                 self.world.spawn_yaw = self.player.yaw;
@@ -343,16 +395,7 @@ impl Session {
             }
         }
     }
-    fn frame(
-        &mut self,
-        programs: &render::Programs,
-        ui: &mut Ui,
-        media: &mut Media,
-        dt: f32,
-        input: &window::WindowInput,
-    ) -> io::Result<Poll> {
-        let grabbed = input.grabbed;
-        let online = self.network.is_some();
+    fn poll(&mut self, ui: &mut Ui, media: &mut Media) -> io::Result<Poll> {
         if let Some(client) = &mut self.network {
             if let Poll::LevelInit = client.poll(&mut self.world, &mut self.player)? {
                 return Ok(Poll::LevelInit);
@@ -365,7 +408,21 @@ impl Session {
                     media.voice_from(id, &data, e.center(), 1.0);
                 }
             }
-        } else {
+        }
+        Ok(Poll::Playing)
+    }
+
+    fn frame(
+        &mut self,
+        programs: &render::Programs,
+        ui: &mut Ui,
+        media: &mut Media,
+        dt: f32,
+        input: &window::WindowInput,
+    ) {
+        let grabbed = input.grabbed;
+        let online = self.online();
+        if !online {
             self.world.difficulty = ui.options.difficulty;
         }
         let active =
@@ -417,12 +474,7 @@ impl Session {
                     );
                 }
                 first = false;
-                if let Some(client) = &mut self.network {
-                    client.tick(&mut self.world, &mut self.player);
-                } else {
-                    self.world.tick(&mut [&mut self.player]);
-                    self.world.changes.clear();
-                }
+                self.tick();
                 self.renderer.tick_motion(&self.world, &self.player);
             }
             if first && (l_press || r_press) {
@@ -461,64 +513,101 @@ impl Session {
             &ui.options,
             self.time,
         );
-        Ok(Poll::Playing)
     }
 }
 
-type Loaded = (World, Player, Option<Client>);
+#[cfg(not(target_arch = "wasm32"))]
+type Job = mpsc::Receiver<io::Result<Loaded>>;
+#[cfg(target_arch = "wasm32")]
+type Job = std::pin::Pin<Box<dyn Future<Output = io::Result<Loaded>>>>;
 
-fn load_async(
-    task: impl FnOnce() -> io::Result<Loaded> + Send + 'static,
-) -> mpsc::Receiver<io::Result<Loaded>> {
+#[cfg(not(target_arch = "wasm32"))]
+fn load_async(task: impl FnOnce() -> io::Result<Loaded> + Send + 'static) -> Job {
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let _ = tx.send(task());
     });
     rx
 }
-fn load(cmd: Cmd, name: &str) -> io::Result<Loaded> {
-    match cmd {
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load(cmd: Cmd, name: String) -> Job {
+    load_async(move || match cmd {
         Cmd::Connect(address, password) => {
-            let (client, world, player) = Client::connect(&address, name, &password)?;
-            Ok((world, player, Some(client)))
+            Client::connect(&address, &name, &password).map(Loaded::online)
         }
         Cmd::Load(path) => {
             let (world, saved) = save::load(&path)?;
-            let mut player = saved.unwrap_or_else(|| Player::new(name, &world));
-            player.name = name.into();
-            Ok((world, player, None))
+            Ok(Loaded::local(world, saved, &name))
         }
-        Cmd::Generate(options) => {
-            let world = generation::generate(options, name);
-            let player = Player::new(name, &world);
-            Ok((world, player, None))
-        }
+        Cmd::Generate(opts) => Ok(Loaded::local(
+            generation::generate(opts, &name),
+            None,
+            &name,
+        )),
         _ => unreachable!(),
-    }
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load(cmd: Cmd, name: String) -> Job {
+    Box::pin(async move {
+        let (world, saved) = match cmd {
+            Cmd::Connect(address, password) => {
+                return Client::connect(&address, &name, &password)
+                    .await
+                    .map(Loaded::online);
+            }
+            Cmd::Load(path) => storage::load(&path).await?,
+            Cmd::Generate(opts) => {
+                let mut generator = generation::Generator::new(opts, &name);
+                while generator.advance() {
+                    next_frame().await;
+                }
+                (generator.finish(), None)
+            }
+            _ => unreachable!(),
+        };
+        Ok(Loaded::local(world, saved, &name))
+    })
+}
+
+fn change_level(client: Client, player: Player) -> Job {
+    #[cfg(not(target_arch = "wasm32"))]
+    return load_async(move || client.change_level(player).map(Loaded::online));
+    #[cfg(target_arch = "wasm32")]
+    Box::pin(async move { client.change_level(player).await.map(Loaded::online) })
 }
 
 async fn run(launch: Launch) {
     let mut ui = Ui::new(launch.name);
     let mut media = Media::new();
     let programs = render::Programs::new();
+    #[cfg(not(target_arch = "wasm32"))]
     let mut microphones = 0;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut fullscreen = launch.fullscreen;
     let mut initial = launch.command;
     let mut session: Option<Session> = None;
-    let mut job: Option<mpsc::Receiver<io::Result<Loaded>>> = None;
+    let mut job: Option<Job> = None;
     let mut input = window::WindowInput::new();
     prevent_quit();
+    #[cfg(not(target_arch = "wasm32"))]
     let mut present = Instant::now();
     loop {
         if is_quit_requested() {
             break;
         }
         let pause = input.begin_frame();
+        #[cfg(not(target_arch = "wasm32"))]
         if is_key_pressed(KeyCode::F11) {
             fullscreen = !fullscreen;
             set_fullscreen(fullscreen);
         }
-        if let Some(rx) = &job {
+        if let Some(rx) = &mut job {
+            #[cfg(target_arch = "wasm32")]
+            let result = web::poll(rx.as_mut());
+            #[cfg(not(target_arch = "wasm32"))]
             let result = match rx.try_recv() {
                 Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -532,7 +621,10 @@ async fn run(launch: Launch) {
                     Ok(loaded) => {
                         println!(
                             "Playing {} ({} x {} x {})",
-                            loaded.0.name, loaded.0.width, loaded.0.height, loaded.0.depth
+                            loaded.world.name,
+                            loaded.world.width,
+                            loaded.world.height,
+                            loaded.world.depth
                         );
                         session = Some(Session::new(loaded));
                         ui.playing_now();
@@ -558,28 +650,32 @@ async fn run(launch: Launch) {
         if pause && ui.playing() {
             ui.pause();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if microphones != media.microphones().len() {
-            ui.set_microphones(media.microphones());
+            ui.set_microphones(media.microphones().iter().cloned());
             microphones = media.microphones().len();
         }
         let (eye, look) = session
             .as_ref()
             .map_or((Vec3::ZERO, Vec3::Z), |s| (s.player.eye(), s.player.look()));
         media.update(eye, look, ui.options.sound, ui.options.music);
-        media.configure_mic(
-            ui.options.microphone,
-            ui.options.volume,
-            ui.options.loopback,
-        );
-        let client = session.as_mut().and_then(|s| s.network.as_mut());
-        if let Some(data) = media.capture(client.is_some() && ui.options.voice) {
-            if let Some(client) = client {
-                client.voice(data);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            media.configure_mic(
+                ui.options.microphone,
+                ui.options.volume,
+                ui.options.loopback,
+            );
+            let client = session.as_mut().and_then(|s| s.network.as_mut());
+            if let Some(data) = media.capture(client.is_some() && ui.options.voice) {
+                if let Some(client) = client {
+                    client.voice(data);
+                }
             }
         }
         clear_background(BLACK);
         if let Some(s) = session.as_mut().filter(|_| job.is_none()) {
-            match s.frame(&programs, &mut ui, &mut media, get_frame_time(), &input) {
+            match s.poll(&mut ui, &mut media) {
                 Ok(Poll::Playing) => {}
                 Ok(Poll::LevelInit) => {
                     // Drop the old world and its GPU resources on the render thread.
@@ -587,10 +683,7 @@ async fn run(launch: Launch) {
                     let client = s.network.take().unwrap();
                     let player = session.take().unwrap().player;
                     ui.loading("Changing level\nEsc to cancel");
-                    job = Some(load_async(move || {
-                        let (client, world, player) = client.change_level(player)?;
-                        Ok((world, player, Some(client)))
-                    }));
+                    job = Some(change_level(client, player));
                 }
                 Err(e) => {
                     session = None;
@@ -598,8 +691,11 @@ async fn run(launch: Launch) {
                 }
             }
         }
+        if let Some(s) = session.as_mut().filter(|_| job.is_none()) {
+            s.frame(&programs, &mut ui, &mut media, get_frame_time(), &input);
+        }
         let playing = ui.playing();
-        let online = session.as_ref().is_some_and(|s| s.network.is_some());
+        let online = session.as_ref().is_some_and(Session::online);
         let command = initial
             .take()
             .or_else(|| ui.draw(session.as_ref().map(|s| (&s.world, &s.player)), online));
@@ -613,6 +709,7 @@ async fn run(launch: Launch) {
         }
         if let Some(cmd) = command {
             match cmd {
+                #[cfg(not(target_arch = "wasm32"))]
                 Cmd::Quit => break,
                 Cmd::Title => {
                     ui.title();
@@ -633,7 +730,20 @@ async fn run(launch: Launch) {
                         ui.loading("Saving level\nWriting..");
                         ui.draw(None, false);
                         next_frame().await;
+                        #[cfg(not(target_arch = "wasm32"))]
                         let result = save::save(&path, &s.world, Some(&s.player));
+                        #[cfg(target_arch = "wasm32")]
+                        let result = {
+                            let mut save =
+                                std::pin::pin!(storage::save(&path, &s.world, &s.player));
+                            loop {
+                                if let Some(result) = web::poll(save.as_mut()) {
+                                    break result;
+                                }
+                                ui.draw(None, false);
+                                next_frame().await;
+                            }
+                        };
                         ui.playing_now();
                         ui.message(match result {
                             Ok(()) => format!("Saved {}", path.display()),
@@ -649,13 +759,16 @@ async fn run(launch: Launch) {
                         Cmd::Load(_) => "Loading level\nReading..",
                         _ => "Connecting to the server\nEsc to cancel",
                     });
-                    job = Some(load_async(move || load(task, &user)));
+                    job = Some(load(task, user));
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        media.update_voice(session.as_ref().and_then(|s| s.network.as_ref()), &mut ui);
         input.capture(ui.playing());
         // Pace presentations, including time spent swapping the previous frame.
         // Keep the deadline across short sleep overruns, never catch up a stall.
+        #[cfg(not(target_arch = "wasm32"))]
         if ui.options.limit {
             present += Duration::from_secs_f64(1. / 60.);
             let now = Instant::now();
@@ -669,6 +782,7 @@ async fn run(launch: Launch) {
         }
         next_frame().await;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     media.capture(false);
     input.capture(false);
 }

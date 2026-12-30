@@ -6,7 +6,8 @@ use macroquad::prelude::*;
 
 #[path = "ui/art.rs"]
 mod art;
-#[path = "ui/files.rs"]
+#[cfg_attr(not(target_arch = "wasm32"), path = "ui/files.rs")]
+#[cfg_attr(target_arch = "wasm32", path = "ui/web_files.rs")]
 mod files;
 #[path = "ui/hud.rs"]
 mod hud;
@@ -16,14 +17,17 @@ mod inventory;
 mod menus;
 #[path = "ui/options.rs"]
 mod options;
+#[path = "ui/servers.rs"]
+mod servers;
 #[path = "ui/widgets.rs"]
 mod widgets;
 
 use art::{Art, Frame};
-use files::{Files, Servers};
+use files::Files;
 use hud::Hud;
 use inventory::Build;
 pub use options::Options;
+use servers::Servers;
 use widgets::Editor;
 
 pub enum Cmd {
@@ -32,6 +36,7 @@ pub enum Cmd {
     Save(PathBuf),
     Connect(String, String),
     Title,
+    #[cfg(not(target_arch = "wasm32"))]
     Quit,
     Chat(String),
     Act(Action),
@@ -119,12 +124,23 @@ impl Ui {
         self.art.skin = skin;
     }
 
-    pub fn set_microphones(&mut self, devices: &[String]) {
+    #[cfg(target_arch = "wasm32")]
+    pub fn microphone_error(&mut self, message: String) {
+        if self.state.screen == Screen::Voice {
+            self.options.mic_status = message;
+        } else {
+            self.options.mic_status.clear();
+            self.message(message);
+        }
+    }
+
+    pub fn set_microphones(&mut self, devices: impl IntoIterator<Item = String>) {
         self.state.microphones.truncate(1);
-        self.state.microphones.extend_from_slice(devices);
-        if self.options.microphone > devices.len() {
+        self.state.microphones.extend(devices);
+        if self.options.microphone >= self.state.microphones.len() {
             self.options.microphone = 0;
         }
+        self.state.selected_input = self.options.microphone;
     }
 
     pub fn playing(&self) -> bool {
@@ -237,6 +253,10 @@ impl State {
                 self.screen,
                 &mut self.editor,
             );
+            #[cfg(target_arch = "wasm32")]
+            if online && options.voice && options.mic_status.is_empty() {
+                f.right("Mic ON", if options.fps { 14 } else { 2 }, 0x80ff80);
+            }
         }
         match self.screen {
             Play | Chat | Death(_) | Error => (),
@@ -270,8 +290,5 @@ fn shift() -> bool {
     is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift)
 }
 fn now_seed() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
+    indev::unix_time().as_nanos() as u64
 }

@@ -62,7 +62,12 @@ impl Hud {
     pub fn memory(&mut self, f: &Frame, color: u32) {
         if f.time >= self.memory_refresh {
             self.memory_refresh = f.time + 1.;
-            // Native builds have no VM heap: show system availability and this process's RSS.
+            #[cfg(target_arch = "wasm32")]
+            {
+                let pages = std::arch::wasm32::memory_size(0);
+                self.memory_lines[0] = format!("WASM memory: {}MB", pages / 16);
+            }
+            #[cfg(target_os = "linux")]
             let value = |source: &str, key: &str| {
                 source
                     .lines()
@@ -70,6 +75,7 @@ impl Hud {
                     .and_then(|s| s.split_ascii_whitespace().next())
                     .and_then(|s| s.parse::<u64>().ok())
             };
+            #[cfg(target_os = "linux")]
             if let (Ok(sys), Ok(process)) = (
                 std::fs::read_to_string("/proc/meminfo"),
                 std::fs::read_to_string("/proc/self/status"),

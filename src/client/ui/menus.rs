@@ -152,6 +152,7 @@ impl State {
                 let load = f.row(y + 96, "Load level..");
                 let options = f.row(y + 132, "Options...");
                 let credits = f.button(x + 201, y + 132, 20, "?", true);
+                #[cfg(not(target_arch = "wasm32"))]
                 let quit = f.button(x - 21, y + 132, 20, "X", true);
 
                 if generate {
@@ -169,6 +170,7 @@ impl State {
                 if credits {
                     return self.goto(Credits);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 if quit {
                     return Some(Cmd::Quit);
                 }
