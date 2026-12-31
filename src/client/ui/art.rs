@@ -362,8 +362,8 @@ impl<'a> Frame<'a> {
     }
 }
 
-pub(super) struct PixelFont {
-    texture: Texture2D,
+pub(crate) struct PixelFont {
+    pub(crate) texture: Texture2D,
     advances: [u8; 128],
 }
 
@@ -374,7 +374,7 @@ fn dim(c: u32) -> u32 {
     (c & 0xfcfcfc) >> 2
 }
 
-fn glyphs(s: &str, base: u32) -> impl Iterator<Item = (usize, char, u32)> + '_ {
+pub(crate) fn glyphs(s: &str, base: u32) -> impl Iterator<Item = (usize, char, u32)> + '_ {
     let mut chars = s.char_indices().peekable();
     let mut color = base;
     std::iter::from_fn(move || {

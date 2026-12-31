@@ -510,7 +510,7 @@ impl Session {
             &self.player,
             media,
             hit,
-            &ui.options,
+            ui,
             self.time,
         );
     }

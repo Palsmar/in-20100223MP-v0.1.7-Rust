@@ -1,4 +1,7 @@
-use crate::{media::Media, ui::Options};
+use crate::{
+    media::Media,
+    ui::{glyphs, Options, PixelFont, Ui},
+};
 use indev::{item, Entity, Event, Hit, Player, Stack, World};
 use macroquad::prelude::*;
 use std::f32::consts::{PI, TAU};
@@ -52,24 +55,9 @@ struct Textures {
     pig: Texture2D,
     sheep: Texture2D,
     fur: Texture2D,
-    font: Texture2D,
-    widths: [u8; 256],
 }
 impl Textures {
     fn new() -> Self {
-        let glyphs = image(asset!("default.png"));
-        let widths = std::array::from_fn(|i| {
-            if i == 32 {
-                return 4;
-            }
-            let start = (i / 16) * 8 * 128 + (i % 16) * 8;
-            (0..8)
-                .rev()
-                .find(|&x| (0..8).any(|y| glyphs.bytes[(start + x + y * 128) * 4 + 3] > 0))
-                .map_or(4, |x| x as u8 + 2)
-        });
-        let font = Texture2D::from_image(&glyphs);
-        font.set_filter(FilterMode::Nearest);
         Self {
             terrain: texture(asset!("terrain.png")),
             items: texture(asset!("gui/items.png")),
@@ -115,8 +103,6 @@ impl Textures {
             pig: texture(asset!("mob/pig.png")),
             sheep: texture(asset!("mob/sheep.png")),
             fur: texture(asset!("mob/sheep_fur.png")),
-            font,
-            widths,
         }
     }
 }
@@ -402,9 +388,10 @@ impl Renderer {
         p: &Player,
         media: &mut Media,
         hit: Option<Hit>,
-        o: &Options,
+        ui: &Ui,
         alpha: f32,
     ) {
+        let o = &ui.options;
         let prev = self.ticks.replace(w.ticks);
         let steps = prev.map_or(1, |t| w.ticks.saturating_sub(t).min(20)) as usize;
         if steps > 0 {
@@ -449,8 +436,8 @@ impl Renderer {
                     },
                 ));
             }
-            self.pass(prog, w, p, media, hit, o, &scene, -1.);
-            self.pass(prog, w, p, media, hit, o, &scene, 1.);
+            self.pass(prog, w, p, media, hit, ui, &scene, -1.);
+            self.pass(prog, w, p, media, hit, ui, &scene, 1.);
             set_default_camera();
             let m = &prog.additive;
             m.set_uniform("Scene", vec4(15., 0., 0., 0.));
@@ -467,7 +454,7 @@ impl Renderer {
             );
         } else {
             self.stereo = None;
-            self.pass(prog, w, p, media, hit, o, &scene, 0.);
+            self.pass(prog, w, p, media, hit, ui, &scene, 0.);
         }
         gl_use_default_material();
         set_default_camera();
@@ -480,7 +467,7 @@ impl Renderer {
         p: &Player,
         media: &mut Media,
         hit: Option<Hit>,
-        o: &Options,
+        ui: &Ui,
         s: &Scene,
         eye: f32,
     ) {
@@ -523,7 +510,7 @@ impl Renderer {
             }
             b.flush(Some(&t.terrain));
         }
-        self.actors.draw(w, p, media, b, t, s, o);
+        self.actors.draw(w, p, media, b, t, s, ui);
         self.effects.draw(w, p, b, t, s);
         let ground = if w.ground_level > w.water_level && matches!(w.default_fluid, 8 | 9) {
             &t.grass
@@ -549,7 +536,8 @@ impl Renderer {
         if let Some(h) = hit.filter(|_| !s.water) {
             terrain::selection(b, w, h, p.mining, s.eye, prog, &t.terrain);
         }
-        if !o.third_person {
+        self.actors.draw_names(prog, ui.font());
+        if !ui.options.third_person {
             set_camera(&View(projection * s.bob, target.clone()));
             prog.objects.set_uniform("Scene", vec4(15., eye, 1., 0.));
             prog.objects.set_uniform("Fog", Vec4::ZERO);

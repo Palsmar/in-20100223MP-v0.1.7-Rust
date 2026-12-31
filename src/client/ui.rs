@@ -22,6 +22,7 @@ mod servers;
 #[path = "ui/widgets.rs"]
 mod widgets;
 
+pub(crate) use art::{glyphs, PixelFont};
 use art::{Art, Frame};
 use files::Files;
 use hud::Hud;
@@ -118,6 +119,10 @@ impl Ui {
             state,
             clicked: Cell::new(false),
         }
+    }
+
+    pub fn font(&self) -> &PixelFont {
+        &self.art.font
     }
 
     pub fn set_skin(&mut self, skin: Option<Texture2D>) {

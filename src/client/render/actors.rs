@@ -425,6 +425,8 @@ pub(super) struct Actors {
     local: Motion,
     hand: Hand,
     motions: HashMap<i32, Motion>,
+    names: Batch,
+    name_shadows: Batch,
 }
 impl Actors {
     pub fn new(p: &Player) -> Self {
@@ -437,6 +439,8 @@ impl Actors {
                 progress: 0.,
             },
             motions: HashMap::new(),
+            names: Batch::default(),
+            name_shadows: Batch::default(),
         }
     }
 
@@ -456,14 +460,14 @@ impl Actors {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
-        &self,
+        &mut self,
         w: &World,
         p: &Player,
         media: &mut Media,
         b: &mut Batch,
         t: &Textures,
         s: &Scene,
-        o: &Options,
+        ui: &Ui,
     ) {
         for e in &w.entities {
             let motion = if e.kind == 0 || e.kind >= 48 {
@@ -478,6 +482,17 @@ impl Actors {
             };
             if let Some(m) = motion {
                 pos.y += m.height_offset(s.alpha);
+            }
+            // A name can still be on screen when the model is outside its draw range.
+            if e.kind == 0 && !e.name.is_empty() && p.pos.distance_squared(e.pos) <= 128. * 128. {
+                nameplate(
+                    &mut self.names,
+                    &mut self.name_shadows,
+                    ui.font(),
+                    s,
+                    pos,
+                    &e.name,
+                );
             }
             let r = match e.kind {
                 9 => 4.,
@@ -592,9 +607,6 @@ impl Actors {
                                 _ => &t.skin,
                             });
                             model.humanoid(t, texture, base, &pose, &e.armor, e.stack);
-                            if e.kind == 0 && !e.name.is_empty() {
-                                nameplate(b, t, s, pos, &e.name);
-                            }
                         }
                     }
                 }
@@ -603,7 +615,7 @@ impl Actors {
                 burning(b, t, s, pos, if e.kind == 1 { 0.35 } else { 1.9 });
             }
         }
-        if o.third_person {
+        if ui.options.third_person {
             let pos = p.prev_pos.lerp(p.pos, s.alpha);
             let light = w.brightness(p.eye().floor().as_ivec3());
             let skin = media.skin(&p.name);
@@ -630,6 +642,18 @@ impl Actors {
                 burning(b, t, s, pos, 1.9);
             }
         }
+    }
+
+    pub fn draw_names(&mut self, prog: &Programs, font: &PixelFont) {
+        if self.names.meshes().is_empty() {
+            return;
+        }
+        // Java draws opaque glyphs on both sides of the depth test, but only
+        // draws the offset shadow where the world doesn't hide it.
+        gl_use_material(&prog.objects);
+        self.name_shadows.flush(Some(&font.texture));
+        gl_use_material(&prog.overlay);
+        self.names.flush(Some(&font.texture));
     }
 }
 #[cfg(test)]
@@ -797,40 +821,39 @@ fn burning(b: &mut Batch, t: &Textures, s: &Scene, pos: Vec3, height: f32) {
     }
     b.flush(Some(&t.terrain));
 }
-fn nameplate(b: &mut Batch, t: &Textures, s: &Scene, pos: Vec3, name: &str) {
-    let dist = s.eye.distance(pos);
-    if dist > 64. {
+fn nameplate(
+    names: &mut Batch,
+    shadows: &mut Batch,
+    font: &PixelFont,
+    s: &Scene,
+    pos: Vec3,
+    name: &str,
+) {
+    // RenderLiving.renderLivingLabel anchors the top of the text at eye height + 0.8.
+    let right = s.right * 0.05;
+    let down = -s.up * 0.05;
+    let center = pos + Vec3::Y * 2.42 + down * 4.;
+    let half = font.width(name) as f32 * 0.5;
+    if !s.frustum.visible(center, (half + 8.) * 0.05) {
         return;
     }
-    let c = pos + Vec3::Y * 2.35;
-    let width = name
-        .bytes()
-        .map(|i| t.widths[i as usize] as f32)
-        .sum::<f32>();
-    let scale = 0.02666667;
-    b.quad(
-        plane(
-            c,
-            s.right * ((width * 0.5 + 1.) * scale),
-            s.up * (5. * scale),
-        ),
-        FULL,
-        Color::new(0., 0., 0., 0.25),
-        WHITE_LIGHT,
-    );
-    b.flush(None);
-    let mut x = -width * 0.5;
-    for ch in name.bytes() {
-        let mid = c + s.right * ((x + 4.) * scale) + (s.eye - c).normalize_or_zero() * 0.005;
-        b.quad(
-            plane(mid, s.right * (4. * scale), s.up * (4. * scale)),
-            FULL,
-            WHITE,
-            tile(ch, 0xf0),
-        );
-        x += t.widths[ch as usize] as f32;
+    let shadow = right + down - s.right.cross(s.up) * 0.0025;
+    let mut mid = center + right * (4. - half);
+    let base = if name.eq_ignore_ascii_case("MrLordSith") {
+        0xffff00
+    } else {
+        0xffffff
+    };
+    for (_, ch, color) in glyphs(name, base) {
+        if ch != ' ' {
+            let id = if ch.is_ascii() { ch as u8 } else { b'?' };
+            let quad = plane(mid, right * 4., -down * 4.);
+            let data = tile(id, 0xf0);
+            names.quad(quad, FULL, tint(rgb(color)), data);
+            shadows.quad(quad.map(|v| v + shadow), FULL, grey(80. / 255.), data);
+        }
+        mid += right * font.advance(ch) as f32;
     }
-    b.flush(Some(&t.font));
 }
 fn arrow(b: &mut Batch, t: &Textures, e: &Entity, pos: Vec3, light: f32) {
     let dir = if e.vel.length_squared() > 0.0001 {
