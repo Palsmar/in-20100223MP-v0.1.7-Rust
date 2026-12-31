@@ -1,3 +1,6 @@
+#[path = "media/skin.rs"]
+mod skin;
+
 use crate::ui::Ui;
 use glam::Vec3;
 use indev::{network::Client, Packet};
@@ -48,6 +51,7 @@ extern "C" {
 }
 
 pub struct Media {
+    skins: skin::Skins,
     listener: Option<(Vec3, Vec3, bool, bool)>,
     microphone: Option<(u32, usize)>,
     online: bool,
@@ -65,6 +69,7 @@ impl Media {
             }
         }
         Self {
+            skins: skin::Skins::new(),
             listener: None,
             microphone: None,
             online: false,
@@ -144,12 +149,12 @@ impl Media {
         }
     }
 
-    pub fn skin(&self, _name: &str) -> Option<macroquad::texture::Texture2D> {
-        // Offline players use the renderer's bundled char.png, not a profile skin.
-        None
+    pub fn skin(&mut self, name: &str) -> Option<macroquad::texture::Texture2D> {
+        self.skins.get(name)
     }
 
     pub fn update(&mut self, eye: Vec3, look: Vec3, sound: bool, music: bool) {
+        self.skins.update();
         let state = (eye, look, sound, music);
         if self.listener == Some(state) {
             return;

@@ -26,6 +26,8 @@ Open **Multiplayer → Direct connect**. Ask the server owner for the address th
 
 For voice chat, the server owner must enable `voicechat-enabled=true`. Join the server, open **Esc → Options → Voice Chat**, turn on the microphone and grant permission. Switching away from the browser tab turns the microphone off.
 
+The browser looks up player names through [PlayerDB](https://playerdb.co/) and loads skins from `textures.minecraft.net`. If a name has no Minecraft profile or the lookup fails, the default skin remains visible. Desktop-only local skin files aren't available to the browser.
+
 > The browser client requires `online-mode=false`. This disables account verification for the whole server. WSS encrypts the connection but does not prevent username impersonation. Don't rely on usernames alone for operator privileges.
 
 ### Hosting a server

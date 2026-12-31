@@ -1,14 +1,11 @@
-use super::{cache, https, local, worker};
+#[cfg_attr(not(target_arch = "wasm32"), path = "skin/native.rs")]
+#[cfg_attr(target_arch = "wasm32", path = "skin/web.rs")]
+mod source;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
-use macroquad::prelude::{FilterMode, Image, Texture2D};
+use macroquad::prelude::{get_time, FilterMode, Image, Texture2D};
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    env, fs,
-    path::Path,
-    sync::mpsc::{self, Receiver, SyncSender},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Duration};
 
 const SKIN_BYTES: usize = 64 * 32 * 4;
 const PNG_LIMIT: usize = 256 * 1024;
@@ -16,65 +13,51 @@ const REFRESH: Duration = Duration::from_secs(24 * 3600);
 
 struct Entry {
     texture: Option<Texture2D>,
-    retry: Option<Instant>,
-    used: Instant,
+    retry: Option<f64>,
+    used: f64,
 }
 
 pub(super) struct Skins {
     textures: HashMap<String, Entry>,
-    requests: SyncSender<String>,
-    results: Receiver<(String, Option<Vec<u8>>)>,
+    source: source::Source,
 }
 
 impl Skins {
-    pub fn new(online: bool) -> Self {
-        let (requests, names) = mpsc::sync_channel::<String>(32);
-        let (images, results) = mpsc::sync_channel(32);
-        worker("skins", move || {
-            let mode = env::var("INDEV_SKIN_OVERRIDES")
-                .unwrap_or_else(|_| "mixed".into())
-                .to_ascii_lowercase();
-            for name in names {
-                let pixels = load(&name, &mode, online);
-                if images.send((name, pixels)).is_err() {
-                    break;
-                }
-            }
-        });
+    pub fn new() -> Self {
         Self {
             textures: HashMap::new(),
-            requests,
-            results,
+            source: source::Source::new(),
+        }
+    }
+
+    // Poll once per frame, even when a player has left the camera's view.
+    pub fn update(&mut self) {
+        while let Some((key, pixels)) = self.source.poll() {
+            if let Some(entry) = self.textures.get_mut(&key) {
+                let delay = if let Some(bytes) = pixels {
+                    let t = Texture2D::from_rgba8(64, 32, &bytes);
+                    t.set_filter(FilterMode::Nearest);
+                    entry.texture = Some(t);
+                    REFRESH
+                } else {
+                    // Keep the last working texture on a failed refresh.
+                    Duration::from_secs(300)
+                };
+                entry.retry = Some(get_time() + delay.as_secs_f64());
+            }
         }
     }
 
     pub fn get(&mut self, name: &str) -> Option<Texture2D> {
-        let now = Instant::now();
-        for (key, pixels) in self.results.try_iter() {
-            if let Some(entry) = self.textures.get_mut(&key) {
-                entry.texture = pixels.map(|bytes| {
-                    let t = Texture2D::from_rgba8(64, 32, &bytes);
-                    t.set_filter(FilterMode::Nearest);
-                    t
-                });
-                entry.retry = Some(
-                    now + if entry.texture.is_some() {
-                        REFRESH
-                    } else {
-                        Duration::from_secs(300)
-                    },
-                );
-            }
-        }
+        let now = get_time();
         if let Some(entry) = self.textures.get_mut(name) {
             entry.used = now;
-            if entry.retry.is_some_and(|t| t <= now) && self.requests.try_send(name.into()).is_ok()
-            {
+            if entry.retry.is_some_and(|t| t <= now) && self.source.request(name) {
                 entry.retry = None;
             }
             return entry.texture.clone();
         }
-        if !valid_name(name) || self.requests.try_send(name.into()).is_err() {
+        if !valid_name(name) || !self.source.request(name) {
             return None;
         }
         if self.textures.len() >= 256 {
@@ -82,7 +65,7 @@ impl Skins {
                 .textures
                 .iter()
                 .filter(|(_, e)| e.retry.is_some())
-                .min_by_key(|(_, e)| e.used)
+                .min_by(|(_, a), (_, b)| a.used.total_cmp(&b.used))
                 .map(|(key, _)| key.clone());
             if let Some(key) = oldest {
                 self.textures.remove(&key);
@@ -107,60 +90,7 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+'))
 }
 
-fn load(name: &str, mode: &str, online: bool) -> Option<Vec<u8>> {
-    if matches!(mode, "local" | "mixed") {
-        let path = Path::new("legacyfix/skin").join(format!("{name}.png"));
-        if let Some(skin) = local(&path, PNG_LIMIT).and_then(|bytes| decode(&bytes, false)) {
-            return Some(skin);
-        }
-    }
-    let api = matches!(mode, "mixed" | "api");
-    let dir = if api {
-        "cache/skins/mixed"
-    } else {
-        "cache/skins/mojang"
-    };
-    let path = Path::new(dir).join(format!("{name}.rgba"));
-    let saved = local(&path, SKIN_BYTES).filter(|v| v.len() == SKIN_BYTES);
-    if !online
-        || saved.is_some()
-            && fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|t| t < REFRESH)
-    {
-        return saved;
-    }
-    let override_skin = if api {
-        https(&format!("https://betacraft.uk/api/skin/{name}"), PNG_LIMIT)
-            .and_then(|png| decode(&png, false))
-    } else {
-        None
-    };
-    if let Some(skin) = override_skin.or_else(|| mojang(name)) {
-        cache(&path, &skin);
-        Some(skin)
-    } else {
-        saved
-    }
-}
-
-fn json(url: &str) -> Option<Value> {
-    serde_json::from_slice(&https(url, 65536)?).ok()
-}
-
-fn mojang(name: &str) -> Option<Vec<u8>> {
-    let user = json(&format!(
-        "https://api.minecraftservices.com/minecraft/profile/lookup/name/{name}"
-    ))?;
-    let id = user["id"].as_str()?;
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let profile = json(&format!(
-        "https://sessionserver.mojang.com/session/minecraft/profile/{id}"
-    ))?;
+fn profile_skin(profile: &Value) -> Option<(String, bool)> {
     let property = profile["properties"]
         .as_array()?
         .iter()
@@ -169,11 +99,10 @@ fn mojang(name: &str) -> Option<Vec<u8>> {
     let textures: Value = serde_json::from_slice(&decoded).ok()?;
     let skin = &textures["textures"]["SKIN"];
     let hash = texture_hash(skin["url"].as_str()?)?;
-    let data = https(
-        &format!("https://textures.minecraft.net/texture/{hash}"),
-        PNG_LIMIT,
-    )?;
-    decode(&data, skin["metadata"]["model"] == "slim")
+    Some((
+        format!("https://textures.minecraft.net/texture/{hash}"),
+        skin["metadata"]["model"] == "slim",
+    ))
 }
 
 fn texture_hash(url: &str) -> Option<&str> {
@@ -184,7 +113,8 @@ fn texture_hash(url: &str) -> Option<&str> {
 }
 
 fn decode(png: &[u8], slim: bool) -> Option<Vec<u8>> {
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0@\0\0\0")
+    if png.len() > PNG_LIMIT
+        || !png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0@\0\0\0")
         || !matches!(png.get(23), Some(32 | 64))
     {
         return None;
@@ -273,6 +203,26 @@ mod tests {
         let out = convert(vec![255; SKIN_BYTES], false);
         assert_eq!(out[(8 * 64 + 40) * 4 + 3], 0);
         assert_eq!(out[(24 * 64 + 40) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn profile_preserves_slim_model_and_upgrades_legacy_texture_links() {
+        let hash = "0123456789abcdef".repeat(4);
+        let skin = serde_json::json!({
+            "url": format!("http://textures.minecraft.net/texture/{hash}"),
+            "metadata": {"model": "slim"}
+        });
+        let value = STANDARD.encode(serde_json::json!({"textures": {"SKIN": skin}}).to_string());
+        let profile = serde_json::json!({"properties": [
+            {"name": "other"}, {"name": "textures", "value": value}
+        ]});
+        assert_eq!(
+            profile_skin(&profile),
+            Some((
+                format!("https://textures.minecraft.net/texture/{hash}"),
+                true
+            ))
+        );
     }
 
     #[test]

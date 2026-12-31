@@ -10,7 +10,7 @@ mod skin;
 use glam::Vec3;
 use macroquad::prelude::Texture2D;
 use std::{
-    env, fs,
+    fs,
     io::Read,
     path::Path,
     sync::{mpsc, Arc, OnceLock},
@@ -31,7 +31,6 @@ pub struct Media {
 
 impl Media {
     pub fn new() -> Self {
-        let online = env::var_os("INDEV_OFFLINE").is_none();
         let (output, commands) = mpsc::sync_channel(128);
         worker("sound", move || audio::run(commands));
         let devices = Arc::new(OnceLock::new());
@@ -39,7 +38,7 @@ impl Media {
         let (mic, control) = mpsc::channel();
         worker("microphone", move || openal::capture(control, &list));
         Self {
-            skins: skin::Skins::new(online),
+            skins: skin::Skins::new(),
             output,
             listener: None,
             devices,
@@ -56,6 +55,7 @@ impl Media {
     }
 
     pub fn update(&mut self, eye: Vec3, look: Vec3, sound: bool, music: bool) {
+        self.skins.update();
         let state = audio::Listener {
             eye,
             look,
